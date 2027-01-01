@@ -904,21 +904,24 @@ impl Workbench {
         self.sync_webview_clipboard_owners();
     }
 
-    /// Invalidates queued clipboard writes whenever a panel hides, shows again, or moves to another window,
-    /// even when `retainContextWhenHidden` keeps the same native `WebviewInstance` and `document_generation`.
+    /// Invalidates queued clipboard writes whenever any webview owner (panel, mounted README, editor inset,
+    /// or notebook back layer) hides, shows again, gets covered/uncovered, or moves to another window,
+    /// even when the same native `WebviewInstance` and `document_generation` survive.
     pub(super) fn sync_webview_clipboard_owners(&mut self) {
-        if self.webview_panels.panels.is_empty() {
-            return;
-        }
-        let windows: Vec<_> = self.webview_panels.panels.iter().map(|panel| self.webview_panel_window(panel)).collect();
-        for (panel, current_window) in self.webview_panels.panels.iter_mut().zip(windows) {
-            let visible_now = current_window.is_some() && !panel.covered;
-            if panel.clipboard_window != current_window || panel.clipboard_shown != visible_now {
-                panel.clipboard_window = current_window;
-                panel.clipboard_shown = visible_now;
-                panel.invalidate_clipboard();
+        if !self.webview_panels.panels.is_empty() {
+            let windows: Vec<_> = self.webview_panels.panels.iter().map(|panel| self.webview_panel_window(panel)).collect();
+            for (panel, current_window) in self.webview_panels.panels.iter_mut().zip(windows) {
+                let visible_now = current_window.is_some() && !panel.covered;
+                if panel.clipboard_window != current_window || panel.clipboard_shown != visible_now {
+                    panel.clipboard_window = current_window;
+                    panel.clipboard_shown = visible_now;
+                    panel.invalidate_clipboard();
+                }
             }
         }
+        self.sync_extension_editor_clipboard_owners();
+        self.sync_editor_inset_clipboard_owners();
+        self.sync_notebook_clipboard_owners();
     }
 
     fn create_webview(&mut self, handle: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2145,23 +2148,14 @@ impl Workbench {
 
     fn clipboard_target(&self, event: &WebviewEvent, document_generation: u64, clipboard_generation: u64, window: &Window, cx: &App) -> Option<ClipboardTarget> {
         if event.id.starts_with("extension-editor-") {
-            return (clipboard_generation == document_generation)
-                .then(|| self.extension_editor_clipboard_target(event, document_generation, window, cx))
-                .flatten()
-                .map(ClipboardTarget::ExtensionEditor);
+            return self.extension_editor_clipboard_target(event, document_generation, clipboard_generation, window, cx).map(ClipboardTarget::ExtensionEditor);
         }
         if event.id.starts_with(super::editor_insets::INSET_ID_PREFIX) {
-            return (clipboard_generation == document_generation)
-                .then(|| self.editor_inset_clipboard_target(event, document_generation, window, cx))
-                .flatten()
-                .map(ClipboardTarget::EditorInset);
+            return self.editor_inset_clipboard_target(event, document_generation, clipboard_generation, window, cx).map(ClipboardTarget::EditorInset);
         }
         if let Some(tab) = event.id.strip_prefix(super::notebook_editor::WEBVIEW_ID_PREFIX) {
             let tab = tab.parse().ok()?;
-            return (clipboard_generation == document_generation)
-                .then(|| self.notebook_clipboard_target(tab, event, document_generation, window, cx))
-                .flatten()
-                .map(ClipboardTarget::Notebook);
+            return self.notebook_clipboard_target(tab, event, document_generation, clipboard_generation, window, cx).map(ClipboardTarget::Notebook);
         }
         let (index, panel) = self.webview_panels.panels.iter().enumerate().find(|(_, panel)| panel.handle == event.id)?;
         if panel.covered
@@ -2173,6 +2167,10 @@ impl Workbench {
         }
         let source = event.page_source.as_ref()?;
         if let Some(webview) = &panel.webview {
+            #[cfg(windows)]
+            if !source.current_for(window) {
+                return None;
+            }
             if !source.matches(&webview.instance()) || !panel.owns_keyboard(window, cx) || !webview.has_keyboard() {
                 return None;
             }

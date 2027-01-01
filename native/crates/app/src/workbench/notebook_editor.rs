@@ -266,6 +266,9 @@ struct NotebookView {
 struct BackLayer {
     webview: Webview,
     document_generation: u64,
+    clipboard_generation: u64,
+    clipboard_window: Option<gpui::AnyWindowHandle>,
+    clipboard_shown: bool,
     clip: Retained<ClipView>,
     /// The preloads posted `initialized`.
     initialized: bool,
@@ -284,6 +287,13 @@ struct BackLayer {
     /// backLayerWebView.ts `_currentKernel` (its host's start and its id) and `_preloadsCache` (webview URIs).
     kernel: Option<(u32, String)>,
     preloaded: HashSet<String>,
+}
+
+impl BackLayer {
+    fn invalidate_clipboard(&mut self) {
+        self.clipboard_generation = super::webview_panels::next_document_generation();
+        self.webview.set_clipboard_generation(self.clipboard_generation);
+    }
 }
 
 impl Drop for BackLayer {
@@ -396,7 +406,7 @@ impl Workbench {
             }),
         );
         let clip = ClipView::new(window, &webview);
-        BackLayer { webview, document_generation, clip, initialized: false, output_heights: HashMap::new(), preview_heights: HashMap::new(), preview_versions: HashMap::new(), outputs: HashMap::new(), previews: HashMap::new(), hidden_previews: HashSet::new(), last_scroll: Value::Null, resource_roots: roots, kernel: None, preloaded: HashSet::new() }
+        BackLayer { webview, document_generation, clipboard_generation: document_generation, clipboard_window: Some(window.window_handle()), clipboard_shown: true, clip, initialized: false, output_heights: HashMap::new(), preview_heights: HashMap::new(), preview_versions: HashMap::new(), outputs: HashMap::new(), previews: HashMap::new(), hidden_previews: HashSet::new(), last_scroll: Value::Null, resource_roots: roots, kernel: None, preloaded: HashSet::new() }
     }
 
     /// notebookEditorWidget.ts `_loadKernelPreloads` with backLayerWebView.ts `updateKernelPreloads`: the bound
@@ -548,17 +558,41 @@ impl Workbench {
         self.group_window(group)
     }
 
-    pub(super) fn notebook_clipboard_target(&self, tab: u32, event: &crate::webview::WebviewEvent, document_generation: u64, window: &Window, cx: &gpui::App) -> Option<u32> {
+    pub(super) fn sync_notebook_clipboard_owners(&mut self) {
+        if self.notebook_views.views.is_empty() {
+            return;
+        }
+        let states: Vec<_> = self.notebook_views.views.keys().copied().map(|tab| {
+            let window = self.notebook_webview_window(tab);
+            (tab, window, window.is_some())
+        }).collect();
+        for (tab, current_window, visible_now) in states {
+            let Some(back_layer) = self.notebook_views.views.get_mut(&tab).and_then(|view| view.webview.as_mut()) else { continue };
+            if back_layer.clipboard_window != current_window || back_layer.clipboard_shown != visible_now {
+                back_layer.clipboard_window = current_window;
+                back_layer.clipboard_shown = visible_now;
+                back_layer.invalidate_clipboard();
+            }
+        }
+    }
+
+    pub(super) fn notebook_clipboard_target(&self, tab: u32, event: &crate::webview::WebviewEvent, document_generation: u64, clipboard_generation: u64, window: &Window, cx: &gpui::App) -> Option<u32> {
         let back_layer = self.notebook_views.views.get(&tab)?.webview.as_ref()?;
         if back_layer.document_generation != document_generation
+            || back_layer.clipboard_generation != clipboard_generation
             || self.notebook_webview_window(tab) != Some(window.window_handle())
         {
+            return None;
+        }
+        let source = event.page_source.as_ref()?;
+        #[cfg(windows)]
+        if !source.current_for(window) {
             return None;
         }
         if !back_layer.webview.owns_keyboard(window, cx) {
             return None;
         }
-        event.page_source.as_ref()?.matches(&back_layer.webview.instance()).then_some(tab)
+        source.matches(&back_layer.webview.instance()).then_some(tab)
     }
 
     pub(super) fn evaluate_notebook_webview(&self, tab: u32, script: &str) {
