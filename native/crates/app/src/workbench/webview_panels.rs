@@ -3820,11 +3820,16 @@ mod tests {
                 if !hide {
                     window.focus(&workbench.editor_focus, cx);
                 }
-                let live = workbench.webview_panel_mut("h1").unwrap().webview.as_mut().unwrap();
+                let panel = workbench.webview_panel_mut("h1").unwrap();
+                let clipboard_generation = panel.clipboard_generation;
+                let live = panel.webview.as_mut().unwrap();
                 assert!(page.matches(&live.instance()));
                 let queue = live.queued_scripts_for_test();
-                assert_eq!(queue.len(), 1);
-                assert!(queue[0].contains("pending before the move"));
+                let app_messages: Vec<_> = queue.iter().filter(|script| script.contains("pending before the move")).collect();
+                assert_eq!(app_messages.len(), 1, "pending application message must survive the move");
+                let generation_script = format!("globalThis.__vscodeSetClipboardGeneration?.('{clipboard_generation}')");
+                assert!(queue.iter().any(|script| script == &generation_script), "window move must queue the clipboard generation update");
+                assert!(queue.iter().all(|script| script.contains("pending before the move") || script.starts_with("globalThis.__vscodeSetClipboardGeneration?.('")));
                 live.receive_for_test(r#"{"channel":"webview-ready"}"#);
             });
         }).unwrap();
