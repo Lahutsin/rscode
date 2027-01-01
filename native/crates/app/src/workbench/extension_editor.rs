@@ -71,6 +71,8 @@ pub struct ExtensionEditor {
 struct MarkdownMount {
     group: u32,
     view: MarkdownView,
+    /// Document generation bumped on every `"content"` payload sent to this mounted README.
+    document_generation: u64,
     /// extensionEditor.ts `isScrolledToStart` belongs to this particular webview.
     at_start: bool,
     gpui_focus: GpuiFocus,
@@ -86,8 +88,10 @@ enum MarkdownView {
 #[cfg(test)]
 struct RecordedView {
     id: String,
+    source: webview::TestPageSource,
     keyboard: Cell<bool>,
     messages: Vec<(&'static str, Value)>,
+    replies: RefCell<Vec<String>>,
     placement: Rc<webview::Placement>,
 }
 
@@ -110,6 +114,30 @@ impl MarkdownView {
             Self::Native(view) => view.id(),
             #[cfg(test)]
             Self::Recorded(view) => &view.id,
+        }
+    }
+
+    fn instance(&self) -> webview::WebviewInstance {
+        match self {
+            Self::Native(view) => view.instance(),
+            #[cfg(test)]
+            Self::Recorded(view) => view.source.instance(),
+        }
+    }
+
+    fn evaluate(&self, script: &str) {
+        match self {
+            Self::Native(view) => view.evaluate(script),
+            #[cfg(test)]
+            Self::Recorded(view) => view.replies.borrow_mut().push(script.to_owned()),
+        }
+    }
+
+    fn owns_keyboard(&self, window: &Window, cx: &gpui::App) -> bool {
+        match self {
+            Self::Native(view) => view.owns_keyboard(window, cx),
+            #[cfg(test)]
+            Self::Recorded(view) => view.keyboard.get(),
         }
     }
 
@@ -454,20 +482,22 @@ impl Workbench {
         let pre = webview::pre_dir(&self.app_root);
         for (group, index) in create {
             let editor = &mut self.extension_editors[index];
-            let Some(content) = editor.markdown_content(&self.extensions_viewlet.installed, &self.languages, &self.theme, &tokens_css) else { continue };
+            let Some(mut content) = editor.markdown_content(&self.extensions_viewlet.installed, &self.languages, &self.theme, &tokens_css) else { continue };
             static NEXT_VIEW: AtomicU64 = AtomicU64::new(0);
             // The origin is stable, but a queued event from an earlier mount must never reach its replacement.
             let id = format!("extension-editor-{}", NEXT_VIEW.fetch_add(1, Ordering::Relaxed));
+            let document_generation = super::webview_panels::next_document_generation();
+            content["documentGeneration"] = json!(document_generation.to_string());
             let mut view = match &events {
                 Some(events) => MarkdownView::Native(Webview::new(window, &id, &webview_origin(&editor.id), "", pre.clone(), Vec::new(), events.clone())),
                 #[cfg(test)]
-                None => MarkdownView::Recorded(RecordedView { id, keyboard: Cell::default(), messages: Vec::new(), placement: webview::Placement::recorded(&self.notifications.overlay) }),
+                None => MarkdownView::Recorded(RecordedView { source: webview::TestPageSource::new(&id), id, keyboard: Cell::default(), messages: Vec::new(), replies: RefCell::default(), placement: webview::Placement::recorded(&self.notifications.overlay) }),
                 #[cfg(not(test))]
                 None => return,
             };
             view.send("styles", theme_styles.clone());
             view.send("content", content);
-            editor.webview = Some(MarkdownMount { group, view, at_start: true, gpui_focus: GpuiFocus(focused.clone()) });
+            editor.webview = Some(MarkdownMount { group, view, document_generation, at_start: true, gpui_focus: GpuiFocus(focused.clone()) });
         }
     }
 
@@ -480,11 +510,46 @@ impl Workbench {
         let tokens_css = self.tokens_css();
         let theme_styles = self.webview_styles();
         for editor in self.extension_editors.iter_mut().filter(|editor| editor.webview.is_some()) {
-            let Some(content) = editor.markdown_content(&self.extensions_viewlet.installed, &self.languages, &self.theme, &tokens_css) else { continue };
+            let Some(mut content) = editor.markdown_content(&self.extensions_viewlet.installed, &self.languages, &self.theme, &tokens_css) else { continue };
             if let Some(mount) = &mut editor.webview {
+                mount.document_generation = super::webview_panels::next_document_generation();
+                content["documentGeneration"] = json!(mount.document_generation.to_string());
                 mount.view.send("styles", theme_styles.clone());
                 mount.view.send("content", content);
             }
+        }
+    }
+
+    pub(super) fn extension_editor_window(&self, id: &str) -> Option<gpui::AnyWindowHandle> {
+        let (index, mount) = self.extension_editors.iter().enumerate().find_map(|(index, editor)| {
+            let mount = editor.webview.as_ref()?;
+            (mount.view.id() == id).then_some((index, mount))
+        })?;
+        if self.extension_editor_webview_covered() || !self.visible_extension_groups().contains(&(mount.group, index)) {
+            return None;
+        }
+        self.group_window(mount.group)
+    }
+
+    pub(super) fn extension_editor_clipboard_target(&self, event: &webview::WebviewEvent, document_generation: u64, window: &Window, cx: &gpui::App) -> Option<usize> {
+        let (index, mount) = self.extension_editors.iter().enumerate().find_map(|(index, editor)| {
+            let mount = editor.webview.as_ref()?;
+            (mount.view.id() == event.id).then_some((index, mount))
+        })?;
+        if self.extension_editor_webview_covered()
+            || !self.visible_extension_groups().contains(&(mount.group, index))
+            || self.group_window(mount.group) != Some(window.window_handle())
+            || mount.document_generation != document_generation
+            || !mount.view.owns_keyboard(window, cx)
+        {
+            return None;
+        }
+        event.page_source.as_ref()?.matches(&mount.view.instance()).then_some(index)
+    }
+
+    pub(super) fn evaluate_extension_editor(&self, index: usize, script: &str) {
+        if let Some(mount) = self.extension_editors.get(index).and_then(|editor| editor.webview.as_ref()) {
+            mount.view.evaluate(script);
         }
     }
 
@@ -2200,6 +2265,126 @@ mod tests {
         let installed = Extension { local: Some(local), gallery: None, state: crate::extensions_model::ExtensionState::Installed, ..row };
         assert_eq!(authors(&installed).as_deref(), Some("Jane Doe"));
         assert_eq!(not_available(&installed), None);
+    }
+
+    /// rscode#2014 + #1384: two visible mounted README panes route clipboard replies strictly by their live
+    /// mounted ID, `WebviewInstance`, document generation, and active owner window so neither pane can
+    /// receive the other's replies.
+    #[gpui::test]
+    fn two_visible_readme_panes_route_clipboard_replies_only_to_their_live_view(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = two_extension_pages("readme-clipboard-routing", cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let (id0, src0, gen0, id1, src1, gen1) = workbench.read_with(cx, |workbench, _| {
+            let m0 = workbench.extension_editors[0].webview.as_ref().expect("first README mounted");
+            let m1 = workbench.extension_editors[1].webview.as_ref().expect("second README mounted");
+            assert_ne!(m0.view.id(), m1.view.id());
+            (m0.view.id().to_owned(), m0.view.instance(), m0.document_generation, m1.view.id().to_owned(), m1.view.instance(), m1.document_generation)
+        });
+
+        // Pane 0 focused: its copy reply lands only in pane 0, never pane 1; readText is rejected without reading clipboard.
+        workbench.update_in(cx, |workbench, window, cx| {
+            recorded(workbench, 0).keyboard.set(true);
+            recorded(workbench, 1).keyboard.set(false);
+            let write0 = webview::WebviewEvent {
+                page_source: Some(src0.clone()),
+                id: id0.clone(),
+                channel: webview::CLIPBOARD_CHANNEL.into(),
+                data: json!({ "id": 1, "op": "writeText", "text": "from-readme-0 📋", "userActive": true, "documentGeneration": gen0.to_string(), "clipboardGeneration": gen0.to_string() }),
+                read: None,
+            };
+            workbench.handle_webview_event(write0, window, cx);
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("from-readme-0 📋"));
+            let read0 = webview::WebviewEvent {
+                page_source: Some(src0.clone()),
+                id: id0.clone(),
+                channel: webview::CLIPBOARD_CHANNEL.into(),
+                data: json!({ "id": 2, "op": "readText", "userActive": true, "documentGeneration": gen0.to_string(), "clipboardGeneration": gen0.to_string() }),
+                read: None,
+            };
+            workbench.handle_webview_event(read0, window, cx);
+            assert_eq!(
+                recorded(workbench, 0).replies.borrow().as_slice(),
+                [webview::encode_clipboard_reply(1, true, ""), webview::encode_clipboard_reply(2, false, "Unsupported clipboard operation")],
+            );
+            assert!(recorded(workbench, 1).replies.borrow().is_empty(), "second README pane must not receive first pane's replies");
+
+            // Focus moves to pane 1: its reply lands only in pane 1, and pane 0 gets no new replies.
+            recorded(workbench, 0).keyboard.set(false);
+            recorded(workbench, 1).keyboard.set(true);
+            let write1 = webview::WebviewEvent {
+                page_source: Some(src1.clone()),
+                id: id1.clone(),
+                channel: webview::CLIPBOARD_CHANNEL.into(),
+                data: json!({ "id": 3, "op": "writeText", "text": "from-readme-1", "userActive": true, "documentGeneration": gen1.to_string(), "clipboardGeneration": gen1.to_string() }),
+                read: None,
+            };
+            workbench.handle_webview_event(write1, window, cx);
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("from-readme-1"));
+            assert_eq!(recorded(workbench, 0).replies.borrow().len(), 2);
+            assert_eq!(recorded(workbench, 1).replies.borrow().as_slice(), [webview::encode_clipboard_reply(3, true, "")]);
+
+            // Refreshing README markdown bumps document_generation on the same retained mount: stale gen1 is rejected.
+            workbench.refresh_extension_markdown();
+            let stale1 = webview::WebviewEvent {
+                page_source: Some(src1.clone()),
+                id: id1.clone(),
+                channel: webview::CLIPBOARD_CHANNEL.into(),
+                data: json!({ "id": 4, "op": "writeText", "text": "stale-after-theme-refresh", "userActive": true, "documentGeneration": gen1.to_string(), "clipboardGeneration": gen1.to_string() }),
+                read: None,
+            };
+            workbench.handle_webview_event(stale1, window, cx);
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("from-readme-1"));
+            assert_eq!(recorded(workbench, 1).replies.borrow().len(), 1);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn windows_extension_editor_clipboard_rejects_superseded_focus_generation_before_render(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = two_extension_pages("windows-readme-focus-gen", cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let mount = workbench.extension_editors[0].webview.as_mut().expect("mounted README");
+            let id = mount.view.id().to_owned();
+            let generation = mount.document_generation;
+            let got_focus = Rc::new(Cell::new(Some(window.focus_request_generation())));
+            let keyboard = Rc::new(Cell::new(true));
+            let webview = Webview::for_focus_test(&id, got_focus.clone(), keyboard);
+            let source = webview.instance();
+            mount.view = MarkdownView::Native(webview);
+
+            // GPUI requests focus elsewhere before render: has_keyboard() is still true, but focus generation moved.
+            let other = cx.focus_handle();
+            window.focus(&other, cx);
+            let stale_event = webview::WebviewEvent {
+                page_source: Some(source.clone()),
+                id: id.clone(),
+                channel: webview::CLIPBOARD_CHANNEL.into(),
+                data: json!({ "id": 1, "op": "writeText", "text": "superseded", "userActive": true, "documentGeneration": generation.to_string(), "clipboardGeneration": generation.to_string() }),
+                read: None,
+            };
+            assert_eq!(workbench.extension_editor_clipboard_target(&stale_event, generation, window, cx), None);
+            workbench.handle_webview_event(stale_event, window, cx);
+            assert_eq!(cx.read_from_clipboard(), None);
+
+            // A newer native press at the current focus generation is accepted once GPUI blurs.
+            window.blur(cx);
+            got_focus.set(Some(window.focus_request_generation()));
+            let fresh_event = webview::WebviewEvent {
+                page_source: Some(source),
+                id,
+                channel: webview::CLIPBOARD_CHANNEL.into(),
+                data: json!({ "id": 2, "op": "writeText", "text": "fresh-press", "userActive": true, "documentGeneration": generation.to_string(), "clipboardGeneration": generation.to_string() }),
+                read: None,
+            };
+            assert_eq!(workbench.extension_editor_clipboard_target(&fresh_event, generation, window, cx), Some(0));
+            workbench.handle_webview_event(fresh_event, window, cx);
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("fresh-press"));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
 }

@@ -265,6 +265,7 @@ struct NotebookView {
 /// backLayerWebView.ts: the webview, what it was sent and what it measured.
 struct BackLayer {
     webview: Webview,
+    document_generation: u64,
     clip: Retained<ClipView>,
     /// The preloads posted `initialized`.
     initialized: bool,
@@ -381,10 +382,12 @@ impl Workbench {
         let styles = self.notebook_webview_styles();
         webview.send("styles", styles);
         let html = self.back_layer_html(&renderers, &preloads, base.as_deref());
+        let document_generation = super::webview_panels::next_document_generation();
         webview.send(
             "content",
             json!({
                 "contents": html,
+                "documentGeneration": document_generation.to_string(),
                 "title": crate::nls::localize_key(Some("vs/workbench/contrib/notebook/browser/view/renderers/backLayerWebView#webview title"), "Notebook webview content"),
                 "options": { "allowMultipleAPIAcquire": true, "allowScripts": true, "allowForms": true },
                 "state": null,
@@ -393,7 +396,7 @@ impl Workbench {
             }),
         );
         let clip = ClipView::new(window, &webview);
-        BackLayer { webview, clip, initialized: false, output_heights: HashMap::new(), preview_heights: HashMap::new(), preview_versions: HashMap::new(), outputs: HashMap::new(), previews: HashMap::new(), hidden_previews: HashSet::new(), last_scroll: Value::Null, resource_roots: roots, kernel: None, preloaded: HashSet::new() }
+        BackLayer { webview, document_generation, clip, initialized: false, output_heights: HashMap::new(), preview_heights: HashMap::new(), preview_versions: HashMap::new(), outputs: HashMap::new(), previews: HashMap::new(), hidden_previews: HashSet::new(), last_scroll: Value::Null, resource_roots: roots, kernel: None, preloaded: HashSet::new() }
     }
 
     /// notebookEditorWidget.ts `_loadKernelPreloads` with backLayerWebView.ts `updateKernelPreloads`: the bound
@@ -525,6 +528,43 @@ impl Workbench {
                 "minimalError": self.setting("notebook.output.minimalErrorRendering") == true,
             },
         })
+    }
+
+    pub(super) fn notebook_webview_window(&self, tab: u32) -> Option<gpui::AnyWindowHandle> {
+        use super::{editor_groups::MAIN_PART, layout::Part};
+        if self.webview_covered() {
+            return None;
+        }
+        let modal = self.modal_active_editor();
+        if modal.is_some_and(|editor| editor.model_id == tab) {
+            return self.auxiliary_windows.main_window;
+        }
+        let shows = |group| self.editors.group_active_tab(group).is_some_and(|editor| editor.model_id == tab);
+        let main = (modal.is_none() && self.is_part_visible(Part::Editor)).then_some(MAIN_PART);
+        let group = main.into_iter().chain(self.auxiliary_windows.part_ids()).find_map(|part| match self.editor_groups.part_grid(part) {
+            Some(grid) => grid.bounds().into_iter().find_map(|(group, _)| shows(group).then_some(group)),
+            None => self.part_active_group(part).filter(|group| shows(*group)),
+        })?;
+        self.group_window(group)
+    }
+
+    pub(super) fn notebook_clipboard_target(&self, tab: u32, event: &crate::webview::WebviewEvent, document_generation: u64, window: &Window, cx: &gpui::App) -> Option<u32> {
+        let back_layer = self.notebook_views.views.get(&tab)?.webview.as_ref()?;
+        if back_layer.document_generation != document_generation
+            || self.notebook_webview_window(tab) != Some(window.window_handle())
+        {
+            return None;
+        }
+        if !back_layer.webview.owns_keyboard(window, cx) {
+            return None;
+        }
+        event.page_source.as_ref()?.matches(&back_layer.webview.instance()).then_some(tab)
+    }
+
+    pub(super) fn evaluate_notebook_webview(&self, tab: u32, script: &str) {
+        if let Some(back_layer) = self.notebook_views.views.get(&tab).and_then(|view| view.webview.as_ref()) {
+            back_layer.webview.evaluate(script);
+        }
     }
 
     /// The webview's events for the notebook editor of tab `tab` (backLayerWebView.ts `_initialize` handlers).
@@ -2020,5 +2060,27 @@ mod unit_tests {
         assert_eq!(rects[1].origin.x, px(layout::MARKDOWN_CELL_GUTTER));
         assert_eq!(rects[1].origin.y, px(layouts[2].top - 10.));
         assert_eq!(rects[1].size.height, px(55.));
+    }
+
+    /// A notebook opened inside the modal editor group resolves to the main window, while a notebook
+    /// behind an open modal is rejected.
+    #[gpui::test]
+    fn notebook_clipboard_window_resolves_modal_and_blocks_behind_modal(cx: &mut gpui::TestAppContext) {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.auxiliary_windows.main_window = Some(window.window_handle());
+            workbench.open_untitled(None, window, cx);
+            let grid_tab = workbench.editors.active_tab().expect("main grid tab").model_id;
+            assert_eq!(workbench.notebook_webview_window(grid_tab), Some(window.window_handle()));
+
+            workbench.enter_modal_group(window, cx);
+            workbench.open_untitled(None, window, cx);
+            let modal_tab = workbench.modal_active_editor().expect("modal active tab").model_id;
+            assert_ne!(grid_tab, modal_tab);
+            assert_eq!(workbench.notebook_webview_window(grid_tab), None, "notebook behind modal must be rejected");
+            assert_eq!(workbench.notebook_webview_window(modal_tab), Some(window.window_handle()), "modal notebook must resolve to main window");
+        });
     }
 }
